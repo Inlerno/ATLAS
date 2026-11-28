@@ -4,6 +4,79 @@
 
 ---
 
+## 2026-11-28 — CODEX-004: MM-5B, этап E
+
+Основа — `main` `e5aa3c77eba5ee633351d701197a4944e5ae09c2`. По аудиту CODEX-003 этапы A–D уже в `main`. Владелец утвердил этап E и отдельную панель `ConfigRecovery` для ввода JSON в критерии приёмки. [Issue #21](https://github.com/Inlerno/ATLAS/issues/21)
+
+- Готовность SQLite учитывает момент публикации терминального состояния. Поздний `Ready` не снимает запрет на чтение и запись, даже если Tokio опросил результат открытия раньше таймера.
+- Межпроцессный тест использует реальную пакетную запись `module_config`. Завершение после первой записи до `COMMIT` оставляет обе старые строки. После подтверждённого `COMMIT` сохраняются обе новые. Посторонняя запись остаётся прежней.
+- Актуализированы README, архитектура и ADR-012/015/016. Зафиксированы результат отменённого ожидания `COMMIT`, принятый риск потерянного обновления при двух экземплярах и контракт восстановления через `ConfigRecovery`.
+
+Локально на Windows с Rust 1.99.1 и Node.js 26.13.0 исходная версия провалила тест поздней публикации, исправленная прошла. Прошли `cargo fmt --check`, Clippy и `cargo test --locked` с обычной конфигурацией и `demo-modules`, а также `npm run build` и все 36 тестов Vitest. Статус Windows CI и доступной проверки Linux фиксируется в PR. Результат ручной приёмки пока не подтверждён.
+
+### Ручная приёмка MM-5B на Windows
+
+Проводить в отдельной тестовой учётной записи Windows или виртуальной машине с копией тестовых данных. ATLAS использует системный каталог `LocalApplicationData`. Временное изменение переменной окружения `LOCALAPPDATA` не переносит данные приложения. Для работы с тестовой базой нужна консоль `sqlite3.exe` с поддержкой JSON и таблиц `STRICT`.
+
+Из корня ветки этапа E соберите автономный исполняемый файл. На время сценариев по возможности запускайте только эту сборку.
+
+```powershell
+npm ci
+npm run build
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features demo-modules,tauri/custom-protocol
+$atlasExe = (Resolve-Path -LiteralPath 'src-tauri/target/release/atlas.exe').Path
+$testRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'com.inlerno.atlas'
+$testDb = Join-Path $testRoot 'data\atlas.db'
+$testLogs = Join-Path $testRoot 'logs'
+```
+
+Зафиксируйте SHA сборки, версию Windows и PASS / FAIL / SKIPPED с наблюдениями для каждого пункта. Операции SQLite выполняйте только с указанной тестовой базой.
+
+1. **Миграция.** В пустом тестовом профиле один раз запустите сборку Foundation из коммита `8157ad5` и закройте её. Для этой сборки в отдельной рабочей копии достаточно тех же команд сборки с `--features tauri/custom-protocol`. Запустите сборку MM-5B. В журнале найдите `database migrations applied` с `applied=1`, `latest=1` и `database opened` со `state=ready`. Запишите разницу времени между `ATLAS starting` и `database opened`. Она включает подготовку процесса до открытия SQLite. Повторный запуск должен показать `applied=0`.
+2. **Сохранение.** Выполните `enable`, `disable`, `recover` и изменение настроек через панель модулей. Например, включите `demo.client` с зависимостями, сохраните для `demo.base` `{"fail_on_start":true}` и подтверждённым перезапуском вызовите отказ. Запишите `{"fail_on_start":false}` и выполните «Восстановить». Отключите один модуль и запишите, какие модули и настройки остались включены или сохранены. После запуска той же сборки сравните решения и JSON.
+3. **Обычное закрытие.** Закройте окно работающего ATLAS. Дождитесь завершения процесса и проверьте `database closed` в журнале. Откройте приложение ещё раз и проверьте сохранённые настройки.
+4. **Выход из сеанса и выключение.** В тестовой Windows с работающим ATLAS отдельно выполните выход из учётной записи и выключение. После каждого запуска проверьте журнал предыдущего сеанса, состояние базы и сохранённые настройки. Отметьте, успело ли приложение записать завершение модулей и `database closed`.
+5. **`WM_ENDSESSION`.** В новом тестовом запуске отправьте сообщение только окну проверяемого `atlas.exe`. Используйте пример ниже. Запишите результат доставки, поведение процесса, строки выхода и состояние базы после повторного запуска.
+6. **Нечитаемая запись.** Включите `demo.client` с зависимостями, закройте все тестовые экземпляры и выполните SQL ниже. После запуска ожидаются `ConfigUnavailable` для `demo.base` и блокировка зависимых. Откройте «Восстановить конфигурацию», проверьте пустое поле JSON и сначала отмените диалог. Затем введите `{}` и подтвердите замену. `demo.base` должен стать отключённым и остановленным. Зависимые остаются заблокированы до подтверждённого «Восстановить».
+7. **Два экземпляра и занятость базы.** Запустите две копии до правки одного модуля. В первой сохраните новые настройки этого модуля, во второй переключите его `enabled` из ранее загруженного состояния. После перезапуска проверьте и запишите итог, включая возможную потерю первого изменения. Затем закройте обе копии, удерживайте `BEGIN IMMEDIATE;` в отдельной консоли SQLite и запустите ATLAS. Проверьте `database unavailable`, `ConfigUnavailable` и отказ замены с сообщением `Store`. После проверки завершите ATLAS и выполните `ROLLBACK;` в этой консоли.
+8. **`ReadOnly`.** Закройте приложение и установите `(Get-Item -LiteralPath $testDb).IsReadOnly = $true`. Запустите ATLAS и проверьте чтение сохранённых настроек, строку `database opened read-only` и отказ в сохранении с нейтральной ошибкой. После завершения верните атрибут в `$false` и подтвердите, что конфигурация не изменилась.
+
+SQL для пункта 6 изменяет только `demo.base` в тестовой базе. Ожидаемый вывод `changes()` — `1`. [SQLite PRAGMA](https://sqlite.org/pragma.html#pragma_ignore_check_constraints)
+
+```powershell
+if (-not (Test-Path -LiteralPath $testDb -PathType Leaf)) { throw 'Test database not found' }
+sqlite3.exe -bail $testDb "PRAGMA ignore_check_constraints=ON; UPDATE module_config SET settings='not-json' WHERE module_id='demo.base'; SELECT changes();"
+if ($LASTEXITCODE -ne 0) { throw 'SQLite fixture failed' }
+```
+
+Для пункта 5 используйте проработавшую до готовности тестовую копию. Команда отправляет `WM_ENDSESSION` с `wParam=TRUE` и `lParam=0` как при выключении или перезапуске. Она ограничивает время вызова пятью секундами. Фактический выход проверяется отдельно по процессу и журналу. [WM_ENDSESSION](https://learn.microsoft.com/en-us/windows/win32/shutdown/wm-endsession) · [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw)
+
+```powershell
+$atlasTest = Start-Process -FilePath $atlasExe -PassThru
+Read-Host 'Wait for ATLAS to be ready, then press Enter'
+$atlasTest.Refresh()
+if ($atlasTest.MainWindowHandle -eq [IntPtr]::Zero -or $atlasTest.Path -ne $atlasExe) {
+    throw 'Test ATLAS window not found'
+}
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class AtlasMm5bWindowsCheck {
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SendMessageTimeoutW(
+        IntPtr window, uint message, UIntPtr wParam, IntPtr lParam,
+        uint flags, uint timeoutMilliseconds, out UIntPtr result);
+}
+'@
+$messageResult = [UIntPtr]::Zero
+$sent = [AtlasMm5bWindowsCheck]::SendMessageTimeoutW(
+    $atlasTest.MainWindowHandle, 0x0016, [UIntPtr]::new([uint32]1), [IntPtr]::Zero,
+    0x0002, 5000, [ref]$messageResult)
+"Delivered=$($sent -ne [IntPtr]::Zero) MessageResult=$messageResult Logs=$testLogs"
+```
+
+Вопрос `?-4` закрывается только после подтверждения владельцем пунктов 3–5 и успешного теста завершения процесса в Windows CI. Issue #21 закрывается после ручной приёмки всей функции и слияния последнего PR владельцем.
+
 ## 2026-11-28 — CODEX-002: переход на OpenAI Codex
 
 Аудит CODEX-001 завершён с вердиктом GO. Проверенный baseline `main` — `e250a07beea046a551a9fc8cc6ca2fc0ff59d54e`. Владелец утвердил D1–D5 и новую редакцию `AGENTS.md` для CODEX-002. [Tracking Issue #44](https://github.com/Inlerno/ATLAS/issues/44).

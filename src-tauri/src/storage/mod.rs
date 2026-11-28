@@ -60,14 +60,21 @@ enum StorageError {
 /// opening takes milliseconds (measured on Windows, 17.11.2026).
 pub const READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The result of the opening as the operations see it: published once, by the
-/// opening or by a close, whichever ends the `Pending` state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Ready,
-    ReadOnly,
-    Unavailable,
-    Closed,
+/// One decision for the whole session. The terminal state lives under the
+/// state lock; its timestamp lets a waiter distinguish late publication from
+/// a late wake-up, regardless of which future Tokio polls first.
+enum Readiness {
+    Finished(Instant),
+    Expired,
+}
+
+impl Readiness {
+    fn expired(&self, deadline: Instant) -> bool {
+        match self {
+            Self::Finished(at) => *at >= deadline,
+            Self::Expired => true,
+        }
+    }
 }
 
 /// The storage service. Cloning shares the same service.
@@ -91,17 +98,16 @@ struct Inner {
     /// first [`Storage::close_within`]. A later call waits only for what is
     /// left of it: the exit never waits for the storage twice.
     close_deadline: OnceLock<Instant>,
-    /// Set when the `Pending` state ends, while the state lock is still held:
-    /// whoever wakes up on it then takes the lock and finds the final state.
-    outcome: SetOnce<Outcome>,
-    /// How long the operations wait for `outcome` ([`READINESS_TIMEOUT`]).
+    /// Set by the first terminal state (under the state lock) or by a waiter
+    /// whose deadline has passed. All waiters see the same decision.
+    readiness: SetOnce<Readiness>,
+    /// How long the operations wait for readiness ([`READINESS_TIMEOUT`]).
     readiness_timeout: Duration,
     /// The one readiness deadline of the session, set by the first operation
     /// that waits.
     readiness_deadline: OnceLock<Instant>,
-    /// The deadline passed without a result: no operation runs for the rest
-    /// of the session, whatever the opening does later.
-    readiness_expired: AtomicBool,
+    /// Several waiters and the opening can observe the same expiry.
+    readiness_expiry_logged: AtomicBool,
 }
 
 /// The state of the storage within one session; there is no way back.
@@ -143,10 +149,10 @@ impl Storage {
                 state: Mutex::new(State::Pending),
                 close_requested: AtomicBool::new(false),
                 close_deadline: OnceLock::new(),
-                outcome: SetOnce::new(),
+                readiness: SetOnce::new(),
                 readiness_timeout,
                 readiness_deadline: OnceLock::new(),
-                readiness_expired: AtomicBool::new(false),
+                readiness_expiry_logged: AtomicBool::new(false),
             }),
         }
     }
@@ -165,7 +171,7 @@ impl Storage {
                 // The exit began before the opening did: nothing is opened
                 // or created.
                 *state = State::Closed;
-                publish(&inner, Outcome::Closed);
+                publish(&inner);
                 return;
             }
             let (opened, init_lock) = match &inner.layout {
@@ -224,10 +230,14 @@ impl Storage {
                     State::Unavailable
                 }
             };
-            publish(&inner, Outcome::of(&state));
-            if inner.readiness_expired.load(Ordering::SeqCst)
-                && matches!(*state, State::Ready(_) | State::ReadOnly(_))
+            let readiness = publish(&inner);
+            if matches!(*state, State::Ready(_) | State::ReadOnly(_))
+                && inner
+                    .readiness_deadline
+                    .get()
+                    .is_some_and(|&deadline| readiness.expired(deadline))
             {
+                log_readiness_expiry(&inner);
                 tracing::warn!(
                     "database opened after the readiness deadline: module configuration \
                      stays unavailable for this session"
@@ -253,7 +263,7 @@ impl Storage {
         }
         // Wakes operations still waiting when the opening never ran; after an
         // opening the result is already published and stays as it was.
-        publish(&self.inner, Outcome::Closed);
+        publish(&self.inner);
     }
 
     /// [`Storage::close`] with a bounded wait, for the exit path: a stuck
@@ -339,24 +349,15 @@ impl Storage {
     /// operation fails at once for the rest of the session.
     async fn usable(&self, purpose: Purpose) -> Result<MutexGuard<'_, State>, ConfigStoreError> {
         let inner = &self.inner;
-        if inner.readiness_expired.load(Ordering::SeqCst) {
-            return Err(ConfigStoreError::ReadinessExpired);
-        }
         let deadline = *inner
             .readiness_deadline
             .get_or_init(|| Instant::now() + inner.readiness_timeout);
-        if tokio::time::timeout_at(deadline, inner.outcome.wait())
-            .await
-            .is_err()
-            && inner.outcome.get().is_none()
-        {
-            if !inner.readiness_expired.swap(true, Ordering::SeqCst) {
-                tracing::error!(
-                    limit_ms = inner.readiness_timeout.as_millis() as u64,
-                    "storage readiness deadline passed: module configuration is not read \
-                     or written in this session"
-                );
-            }
+        let readiness = match tokio::time::timeout_at(deadline, inner.readiness.wait()).await {
+            Ok(readiness) => readiness,
+            Err(_) => resolve_readiness(inner, Readiness::Expired),
+        };
+        if readiness.expired(deadline) {
+            log_readiness_expiry(inner);
             return Err(ConfigStoreError::ReadinessExpired);
         }
         let state = inner.state.lock().await;
@@ -383,22 +384,24 @@ fn connection<'a>(
     }
 }
 
-impl Outcome {
-    fn of(state: &State) -> Self {
-        match state {
-            State::Ready(_) => Self::Ready,
-            State::ReadOnly(_) => Self::ReadOnly,
-            // Not reached: the opening always leaves a final state.
-            State::Pending | State::Unavailable => Self::Unavailable,
-            State::Closed => Self::Closed,
-        }
-    }
+/// Record when the terminal state was reached, with the state lock held.
+fn publish(inner: &Inner) -> &Readiness {
+    resolve_readiness(inner, Readiness::Finished(Instant::now()))
 }
 
-/// Publishes the result of the opening. Only the first call counts: the
-/// result of a session never changes.
-fn publish(inner: &Inner, outcome: Outcome) {
-    let _ = inner.outcome.set(outcome);
+fn resolve_readiness(inner: &Inner, readiness: Readiness) -> &Readiness {
+    let _ = inner.readiness.set(readiness);
+    inner.readiness.get().expect("readiness resolved")
+}
+
+fn log_readiness_expiry(inner: &Inner) {
+    if !inner.readiness_expiry_logged.swap(true, Ordering::Relaxed) {
+        tracing::error!(
+            limit_ms = inner.readiness_timeout.as_millis() as u64,
+            "storage readiness deadline passed: module configuration is not read \
+             or written in this session"
+        );
+    }
 }
 
 /// Closes a connection and says how it went. If the caller is dropped while
