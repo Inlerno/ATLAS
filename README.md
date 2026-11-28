@@ -80,10 +80,11 @@ cargo test --features demo-modules
 Держите репозиторий в коротком ASCII-пути вне OneDrive.
 
 ## Документация
-- `CLAUDE.md` — проектные инструкции Claude.
+- [`AGENTS.md`](AGENTS.md) — действующий регламент для OpenAI Codex, основного агента разработки ATLAS.
+- [`CLAUDE.md`](CLAUDE.md) — исторические проектные инструкции Claude.
 - `docs/ARCHITECTURE.md` — архитектура.
 - `docs/ROADMAP.md` — этапы.
-- `docs/DEVELOPMENT_WORKFLOW.md` — процесс разработки с Claude (прямой доступ к репозиторию, PR, проверка на Windows).
+- [`docs/DEVELOPMENT_WORKFLOW.md`](docs/DEVELOPMENT_WORKFLOW.md) — действующий процесс разработки с Codex, согласование изменений, Draft PR и проверки на Windows.
 - `docs/FIRST_STAGE.md` — первый этап.
-- `docs/CLAUDE_CHAT_PROMPTS.md` — готовые запросы.
+- [`docs/CLAUDE_CHAT_PROMPTS.md`](docs/CLAUDE_CHAT_PROMPTS.md) — исторические шаблоны запросов для Claude.
 - `docs/DEVELOPMENT_LOG.md` — версии окружения и журнал проверок.
