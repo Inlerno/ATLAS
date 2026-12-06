@@ -4,6 +4,12 @@
 
 ---
 
+## 2026-12-06 — CODEX-004: уточнение ручной приёмки MM-5B
+
+Владелец слил этап E в `main` (`dcb9454`). В сценарии 5 сообщение `WM_ENDSESSION` теперь направляется в служебное окно Tao по PID тестовой копии ATLAS. [Issue #21](https://github.com/Inlerno/ATLAS/issues/21) · [PR #46](https://github.com/Inlerno/ATLAS/pull/46)
+
+OpenAI Codex проверил пример на Windows 10 22H2 с изолированной release-сборкой `0259f1f` и `demo-modules`. Сообщение дошло, процесс завершился, журнал подтвердил остановку трёх модулей без ошибок и закрытие SQLite. После повторного запуска загрузились сохранённые настройки трёх модулей. Сценарий 4 и ручная приёмка владельцем остаются открытыми.
+
 ## 2026-11-28 — CODEX-004: MM-5B, этап E
 
 Основа — `main` `e5aa3c77eba5ee633351d701197a4944e5ae09c2`. По аудиту CODEX-003 этапы A–D уже в `main`. Владелец утвердил этап E и отдельную панель `ConfigRecovery` для ввода JSON в критерии приёмки. [Issue #21](https://github.com/Inlerno/ATLAS/issues/21)
@@ -36,7 +42,7 @@ $testLogs = Join-Path $testRoot 'logs'
 2. **Сохранение.** Выполните `enable`, `disable`, `recover` и изменение настроек через панель модулей. Например, включите `demo.client` с зависимостями, сохраните для `demo.base` `{"fail_on_start":true}` и подтверждённым перезапуском вызовите отказ. Запишите `{"fail_on_start":false}` и выполните «Восстановить». Отключите один модуль и запишите, какие модули и настройки остались включены или сохранены. После запуска той же сборки сравните решения и JSON.
 3. **Обычное закрытие.** Закройте окно работающего ATLAS. Дождитесь завершения процесса и проверьте `database closed` в журнале. Откройте приложение ещё раз и проверьте сохранённые настройки.
 4. **Выход из сеанса и выключение.** В тестовой Windows с работающим ATLAS отдельно выполните выход из учётной записи и выключение. После каждого запуска проверьте журнал предыдущего сеанса, состояние базы и сохранённые настройки. Отметьте, успело ли приложение записать завершение модулей и `database closed`.
-5. **`WM_ENDSESSION`.** В новом тестовом запуске отправьте сообщение только окну проверяемого `atlas.exe`. Используйте пример ниже. Запишите результат доставки, поведение процесса, строки выхода и состояние базы после повторного запуска.
+5. **`WM_ENDSESSION`.** В новом тестовом запуске используйте пример ниже. Он отправляет сообщение служебному окну `Tao Thread Event Target` проверяемого процесса. Запишите результат доставки, поведение процесса, строки выхода и состояние базы после повторного запуска.
 6. **Нечитаемая запись.** Включите `demo.client` с зависимостями, закройте все тестовые экземпляры и выполните SQL ниже. После запуска ожидаются `ConfigUnavailable` для `demo.base` и блокировка зависимых. Откройте «Восстановить конфигурацию», проверьте пустое поле JSON и сначала отмените диалог. Затем введите `{}` и подтвердите замену. `demo.base` должен стать отключённым и остановленным. Зависимые остаются заблокированы до подтверждённого «Восстановить».
 7. **Два экземпляра и занятость базы.** Запустите две копии до правки одного модуля. В первой сохраните новые настройки этого модуля, во второй переключите его `enabled` из ранее загруженного состояния. После перезапуска проверьте и запишите итог, включая возможную потерю первого изменения. Затем закройте обе копии, удерживайте `BEGIN IMMEDIATE;` в отдельной консоли SQLite и запустите ATLAS. Проверьте `database unavailable`, `ConfigUnavailable` и отказ замены с сообщением `Store`. После проверки завершите ATLAS и выполните `ROLLBACK;` в этой консоли.
 8. **`ReadOnly`.** Закройте приложение и установите `(Get-Item -LiteralPath $testDb).IsReadOnly = $true`. Запустите ATLAS и проверьте чтение сохранённых настроек, строку `database opened read-only` и отказ в сохранении с нейтральной ошибкой. После завершения верните атрибут в `$false` и подтвердите, что конфигурация не изменилась.
@@ -49,30 +55,64 @@ sqlite3.exe -bail $testDb "PRAGMA ignore_check_constraints=ON; UPDATE module_con
 if ($LASTEXITCODE -ne 0) { throw 'SQLite fixture failed' }
 ```
 
-Для пункта 5 используйте проработавшую до готовности тестовую копию. Команда отправляет `WM_ENDSESSION` с `wParam=TRUE` и `lParam=0` как при выключении или перезапуске. Она ограничивает время вызова пятью секундами. Фактический выход проверяется отдельно по процессу и журналу. [WM_ENDSESSION](https://learn.microsoft.com/en-us/windows/win32/shutdown/wm-endsession) · [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw)
+В пункте 5 обработчик завершения работает в служебном окне Tao. Пример ищет ровно одно такое окно по PID запущенной тестовой копии. Он отправляет `WM_ENDSESSION` с `wParam=TRUE` и `lParam=0`, как при выключении или перезапуске. После доставки проверьте завершение процесса, `modules stopped for exit` и `database closed` в журнале. После следующего запуска проверьте сохранённую конфигурацию. Реальный выход из сеанса и выключение проверяются отдельно в пункте 4. [WM_ENDSESSION](https://learn.microsoft.com/en-us/windows/win32/shutdown/wm-endsession) · [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw)
 
 ```powershell
+$env:RUST_LOG = 'info'
 $atlasTest = Start-Process -FilePath $atlasExe -PassThru
-Read-Host 'Wait for ATLAS to be ready, then press Enter'
+$null = Read-Host 'Wait for ATLAS to be ready, then press Enter'
 $atlasTest.Refresh()
-if ($atlasTest.MainWindowHandle -eq [IntPtr]::Zero -or $atlasTest.Path -ne $atlasExe) {
-    throw 'Test ATLAS window not found'
+if ($atlasTest.HasExited -or $atlasTest.Path -ne $atlasExe) {
+    throw 'Test ATLAS process not found'
 }
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class AtlasMm5bWindowsCheck {
-    [DllImport("user32.dll", SetLastError = true)]
+    private delegate bool EnumWindowCallback(IntPtr window, IntPtr state);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr state);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClassNameW(IntPtr window, StringBuilder name, int capacity);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     public static extern IntPtr SendMessageTimeoutW(
         IntPtr window, uint message, UIntPtr wParam, IntPtr lParam,
         uint flags, uint timeoutMilliseconds, out UIntPtr result);
+
+    public static IntPtr[] FindEventTargets(uint expectedProcessId) {
+        var targets = new List<IntPtr>();
+        EnumWindows((window, state) => {
+            uint processId;
+            GetWindowThreadProcessId(window, out processId);
+            if (processId == expectedProcessId) {
+                var name = new StringBuilder(256);
+                if (GetClassNameW(window, name, name.Capacity) != 0 &&
+                    name.ToString() == "Tao Thread Event Target") {
+                    targets.Add(window);
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return targets.ToArray();
+    }
 }
 '@
+$eventTargets = @([AtlasMm5bWindowsCheck]::FindEventTargets([uint32]$atlasTest.Id))
+if ($eventTargets.Count -ne 1) { throw 'Expected exactly one Tao event target for test ATLAS' }
 $messageResult = [UIntPtr]::Zero
 $sent = [AtlasMm5bWindowsCheck]::SendMessageTimeoutW(
-    $atlasTest.MainWindowHandle, 0x0016, [UIntPtr]::new([uint32]1), [IntPtr]::Zero,
+    $eventTargets[0], 0x0016, [UIntPtr]::new([uint32]1), [IntPtr]::Zero,
     0x0002, 5000, [ref]$messageResult)
-"Delivered=$($sent -ne [IntPtr]::Zero) MessageResult=$messageResult Logs=$testLogs"
+$exited = $atlasTest.WaitForExit(10000)
+"Delivered=$($sent -ne [IntPtr]::Zero) MessageResult=$messageResult Exited=$exited Logs=$testLogs"
 ```
 
 Вопрос `?-4` закрывается только после подтверждения владельцем пунктов 3–5 и успешного теста завершения процесса в Windows CI. Issue #21 закрывается после ручной приёмки всей функции и слияния последнего PR владельцем.
