@@ -601,6 +601,10 @@ const INSTANCE_ROLE: &str = "ATLAS_STORAGE_TEST_INSTANCE_ROLE";
 const INSTANCE_ROOT: &str = "ATLAS_STORAGE_TEST_INSTANCE_ROOT";
 /// The prefix of the lines the test processes exchange over pipes.
 const SAYS: &str = "ATLAS-TEST ";
+const REPLACEMENT_BATCH: [(&str, bool, &str); 2] = [
+    ("a", true, r#"{"version":2}"#),
+    ("b", false, r#"{"version":2}"#),
+];
 
 /// Not a test of its own: one ATLAS instance as a separate process, driven by
 /// `two_processes_contend_for_the_first_run` over its standard input and
@@ -612,6 +616,8 @@ const SAYS: &str = "ATLAS-TEST ";
 ///   so the lock is seen to be released by the process, not by its exit;
 /// - role `session`: opens the storage, reads when told and then ends as
 ///   told (`process_end_with_an_attached_wal_copies_nothing_into_the_database`);
+/// - role `config-batch`: stops inside the first row update and, if told to
+///   continue, reports a successful commit before waiting again;
 /// - role `open`: opens the storage as a start of the application does and
 ///   says what came of it.
 #[test]
@@ -677,6 +683,40 @@ fn helper_instance_process() {
             }
             say("done");
             for line in lines {
+                line.expect("read");
+            }
+        });
+    } else if role == "config-batch" {
+        run(async {
+            let storage = Storage::new(Ok(layout.root.clone()));
+            storage.open().await;
+            {
+                let mut state = storage.inner.state.lock().await;
+                let State::Ready(conn) = &mut *state else {
+                    panic!("configuration storage is not writable");
+                };
+                let mut handle = conn.lock_handle().await.expect("SQLite handle");
+                let mut first_change = true;
+                handle.set_update_hook(move |update| {
+                    if update.table == "module_config" && first_change {
+                        first_change = false;
+                        // This runs on SQLite's worker thread, after the first
+                        // row change and before the next statement or commit.
+                        say("first configuration row changed");
+                        let mut command = String::new();
+                        std::io::stdin()
+                            .read_line(&mut command)
+                            .expect("read command");
+                        assert_eq!(command.trim_end(), "continue");
+                    }
+                });
+            }
+            storage
+                .write_module_configs(&REPLACEMENT_BATCH)
+                .await
+                .expect("commit batch");
+            say("configuration batch committed");
+            for line in std::io::stdin().lock().lines() {
                 line.expect("read");
             }
         });
@@ -2949,6 +2989,61 @@ fn late_opening_after_the_readiness_deadline_stays_unusable_for_the_session() {
     assert!(late.contains("WARN"), "{late}");
 }
 
+#[test]
+fn readiness_depends_on_when_the_outcome_was_published() {
+    for opened_in_time in [true, false] {
+        run(async {
+            let root = TempRoot::new("config-publication-time");
+            let opened = open(&root.layout(), MIGRATIONS)
+                .await
+                .expect("open the database");
+            let timeout = Duration::from_secs(5);
+            let storage = storage_waiting(&root, timeout);
+            tokio::time::pause();
+
+            // Poll once to start the deadline, then keep the future off the
+            // task queue until both the deadline and publication have passed.
+            let mut reader = std::pin::pin!(storage.read_module_config("a"));
+            std::future::poll_fn(|cx| {
+                assert!(reader.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+
+            if !opened_in_time {
+                tokio::time::advance(timeout + Duration::from_secs(1)).await;
+            }
+            {
+                let mut state = storage.inner.state.lock().await;
+                *state = State::Ready(opened.conn);
+                super::publish(&storage.inner);
+            }
+            if opened_in_time {
+                tokio::time::advance(timeout + Duration::from_secs(1)).await;
+            }
+
+            let write = [("a", true, "{}")];
+            if opened_in_time {
+                assert_eq!(reader.await, Ok(None));
+                storage.write_module_configs(&write).await.expect("write");
+            } else {
+                assert_eq!(reader.await, Err(ConfigStoreError::ReadinessExpired));
+                assert_eq!(
+                    storage.write_module_configs(&write).await,
+                    Err(ConfigStoreError::ReadinessExpired)
+                );
+                assert_eq!(
+                    storage
+                        .replace_module_config_if("a", false, "{}", |_| true)
+                        .await,
+                    Err(ConfigStoreError::ReadinessExpired)
+                );
+            }
+            storage.close().await;
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Module configuration: the operations
 // ---------------------------------------------------------------------------
@@ -3054,6 +3149,51 @@ fn rows_of_other_modules_are_left_untouched() {
             ]
         );
     });
+}
+
+#[test]
+fn module_configuration_batch_is_atomic_when_the_process_is_killed() {
+    for commit_before_kill in [false, true] {
+        let root = TempRoot::new("module-config-process-kill");
+        run(async {
+            let storage = product(&root).await;
+            storage
+                .write_module_configs(&[
+                    ("a", false, r#"{"version":1}"#),
+                    ("b", true, r#"{"version":1}"#),
+                    ("unrelated", true, "{}"),
+                ])
+                .await
+                .expect("seed configuration");
+            storage.close().await;
+        });
+
+        let mut writer = Instance::start("config-batch", root.path());
+        assert_eq!(writer.hears(), "first configuration row changed");
+        if commit_before_kill {
+            writer.tell("continue");
+            assert_eq!(writer.hears(), "configuration batch committed");
+        }
+        writer.kill();
+
+        run(async {
+            let storage = product(&root).await;
+            storage.close().await;
+            let mut expected = if commit_before_kill {
+                vec![
+                    row("a", 1, r#"{"version":2}"#),
+                    row("b", 0, r#"{"version":2}"#),
+                ]
+            } else {
+                vec![
+                    row("a", 0, r#"{"version":1}"#),
+                    row("b", 1, r#"{"version":1}"#),
+                ]
+            };
+            expected.push(row("unrelated", 1, "{}"));
+            assert_eq!(module_rows(&root.layout()).await, expected);
+        });
+    }
 }
 
 #[test]
